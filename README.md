@@ -46,6 +46,19 @@ Compose 已设置 `TRUST_PROXY=true`；直接运行 Bun 并接入 Nginx 时，�
 
 镜像内包含 curl，Compose 每 30 秒用它请求 `GET /healthz`，检查进程及数据库连接。探测失败属于被监控服务的状态，不会使容器健康检查失败。
 
+### 在 aws-jp 从 Git 提交构建
+
+`aws-jp` 使用本机镜像和 `/home/router-status/docker-compose.aws.json`。在已配置 SSH 别名的 PowerShell 7.4 或更新版本中运行以下命令，由服务器的 Docker 构建器读取指定提交的归档。
+
+```powershell
+$releaseCommit = (git rev-parse HEAD).Trim()
+$releaseStamp = [DateTime]::UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'")
+$releaseImage = "router-status:$releaseStamp-$($releaseCommit.Substring(0, 7))"
+git archive --format=tar $releaseCommit | ssh -o BatchMode=yes -o ServerAliveInterval=15 aws-jp "sudo -n docker build --platform linux/amd64 --label org.opencontainers.image.revision=$releaseCommit --tag $releaseImage -"
+```
+
+`kiri-build` 解析 `oven/bun:1.4.0` 时曾遇到镜像代理返回 404、直连 Docker Hub 超时。上述命令使用目标机的构建器获取该标签。构建成功后先备份数据库，再更新现有 Compose 文件的 `app` 镜像并运行 `sudo docker compose -f /home/router-status/docker-compose.aws.json up -d --pull never --wait app`。用 `http://127.0.0.1:8787/healthz` 检查服务。
+
 ## 配置
 
 `.env` 是统一服务端配置入口：Docker 部署时与 `compose.yaml` 放在同一目录，由 Compose 的 `env_file` 注入；本地开发时放在项目根目录，由 Bun 加载。真实 `.env` 和数据库不会进入 Git 或构建镜像。
