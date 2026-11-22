@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Database } from 'bun:sqlite';
 import { loadConfig, parseIntervalSeconds, PROJECT_ROOT } from '../src/config';
 import {
 	deleteCheck,
@@ -13,6 +15,7 @@ import {
 } from '../src/db';
 import { getSummary } from '../src/summary';
 import { getBucketMs, getTimeseries } from '../src/timeseries';
+import { createPublicStatusCache } from '../src/publicStatusCache';
 import { fixture, temporaryDirectory } from './helpers';
 
 describe('configuration and SQLite', () => {
@@ -40,7 +43,7 @@ describe('configuration and SQLite', () => {
 		expect(services.db.query('SELECT * FROM results').all()).toHaveLength(1);
 		expect(services.db.query('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' });
 		expect(services.db.query('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
-		expect(services.db.query('PRAGMA user_version').get()).toEqual({ user_version: 3 });
+		expect(services.db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
 	});
 	test('selection is atomic, repeatable, preserves history, and leaves network checks enabled', () => {
 		const services = fixture();
@@ -97,6 +100,102 @@ describe('configuration and SQLite', () => {
 			[1, 1, 100],
 		]);
 		expect(getBucketMs('5h', { minBucketMs: hour })).toBe(hour);
+	});
+	test('backfills hourly counts and preserves exact windows through result edits and deletes', () => {
+		const path = join(temporaryDirectory(), 'version-3.sqlite');
+		const now = Date.UTC(2026, 10, 23, 0, 10);
+		const start = now - 5 * 3600_000;
+		const legacy = new Database(path);
+		try {
+			for (const migration of ['0001_init.sql', '0002_monitoring_sources.sql', '0003_check_intervals.sql']) {
+				legacy.exec(readFileSync(join(PROJECT_ROOT, 'db/migrations', migration), 'utf8'));
+			}
+			legacy.exec('PRAGMA user_version=3');
+			legacy.query(
+				"INSERT INTO checks (id,type,target,model,created_at,provider) VALUES ('model:legacy','model','test','legacy',0,'cloudprobe')",
+			).run();
+			const insert = legacy.query(
+				"INSERT INTO results (check_id,ts,success,region_id,source) VALUES ('model:legacy',?,?, 'unlisted',?)",
+			);
+			insert.run(start - 1, 1, 'cloudprobe');
+			insert.run(start, 0, 'cloudprobe');
+			insert.run(now - 1000, 1, 'cloudprobe');
+			insert.run(now, 1, 'local');
+		} finally {
+			legacy.close();
+		}
+
+		const services = fixture({ databasePath: path, monitoringMode: 'live' });
+		const read = () => getSummary(services, now).checks.find((check) => check.id === 'model:legacy')!;
+		let model = read();
+		expect(model.stats['5h']).toEqual({ total_count: 2, success_count: 1, availability: 0.5 });
+		expect(model.stats['30d'].total_count).toBe(3);
+		expect(model.last_by_region.unlisted.ts).toBe(now - 1000);
+
+		services.db.query('UPDATE results SET ts=?, success=?, region_id=? WHERE ts=?').run(now, 0, 'tokyo', now - 1000);
+		model = read();
+		expect(model.stats['5h']).toEqual({ total_count: 2, success_count: 0, availability: 0 });
+		expect(model.last_by_region.tokyo.ts).toBe(now);
+		expect(model.stats_by_region.unlisted['5h'].total_count).toBe(1);
+		services.db.query('DELETE FROM results WHERE check_id=? AND source=?').run('model:legacy', 'cloudprobe');
+		expect(read().stats['30d'].total_count).toBe(0);
+		expect(read().last_by_region).toEqual({});
+		expect(services.db.query('SELECT source,total_count FROM result_hourly_counts').all()).toEqual([
+			{ source: 'local', total_count: 1 },
+		]);
+	});
+	test('refreshes cached rolling windows at the scheduled boundary or after another connection commits', () => {
+		const path = join(temporaryDirectory(), 'status.sqlite');
+		const services = fixture({ databasePath: path, monitoringMode: 'live', schedulerTickSeconds: 300 });
+		let now = Date.UTC(2026, 10, 23, 0, 4);
+		const fiveHours = 5 * 3600_000;
+		const latestWithoutWrite = now - fiveHours;
+		const row = { check_id: 'net:root', ts: latestWithoutWrite, success: 1, region_id: 'tokyo', source: 'globalping' };
+		insertResult(services, row);
+		const cache = createPublicStatusCache(services, () => now);
+		const root = () => cache.summary().checks.find((check) => check.id === 'net:root')!;
+		const initial = root();
+		expect(initial.stats['5h'].total_count).toBe(1);
+		now += 59_000;
+		expect(root()).toBe(initial);
+		now += 1000;
+		expect(root().stats['5h'].total_count).toBe(0);
+		expect(root().last_checked_at).toBe(latestWithoutWrite);
+
+		const other = openDatabase(path);
+		try {
+			insertResult({ ...services, db: other }, { ...row, ts: now, success: 0 });
+			expect(root()).toMatchObject({ last_checked_at: now, last_status: 'failure', stats: { '5h': { total_count: 1 } } });
+		} finally {
+			other.close();
+		}
+	});
+	test('reuses both historical windows while refreshing them and drops responses with obsolete settings', async () => {
+		const services = fixture({ databasePath: join(temporaryDirectory(), 'status.sqlite'), monitoringMode: 'live' });
+		saveSelection(services, [{ model: 'historical', type: 'model' }]);
+		const id = 'model:historical';
+		let now = Date.UTC(2026, 10, 23, 0, 1);
+		const sample = { check_id: id, ts: now, success: 1, region_id: 'tokyo', source: 'cloudprobe' };
+		insertResult(services, sample);
+		const cache = createPublicStatusCache(services, () => now);
+		try {
+			const before = await Promise.all([cache.overview('7d'), cache.overview('30d')]);
+			expect(before.map((overview) => overview.models[0].total_count)).toEqual([1, 1]);
+			now += 1000;
+			insertResult(services, { ...sample, ts: now });
+			const refresh = cache.refreshHistorical();
+			const during = await cache.overview('30d');
+			expect(during).toBe(before[1]);
+			await refresh;
+			const after = await Promise.all([cache.overview('7d'), cache.overview('30d')]);
+			expect(after.map((overview) => overview.models[0].total_count)).toEqual([2, 2]);
+			expect(await cache.overview('30d')).toBe(after[1]);
+
+			updateCheckSettings(services, id, { interval_seconds: 600 });
+			expect((await cache.overview('30d')).models[0].probe_interval_ms).toBe(600_000);
+		} finally {
+			await cache.close();
+		}
 	});
 	test('online backup includes committed WAL data and opens independently', () => {
 		const directory = temporaryDirectory();

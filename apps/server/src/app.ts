@@ -20,10 +20,11 @@ import { discoverModels, ModelSyncError } from './models';
 import { createRateLimiter } from './rateLimit';
 import { RunBusyError, type Scheduler } from './scheduler';
 import { signJwt, verifyJwt } from './jwt';
-import { getSummary, type WindowKey } from './summary';
+import type { WindowKey } from './summary';
 import { getBucketMs, getTimeseries } from './timeseries';
-import { getOverview, getSources } from './overview';
+import { getSources } from './overview';
 import { getProbeDetail } from './probeDetail';
+import { createPublicStatusCache } from './publicStatusCache';
 
 const SESSION_COOKIE = 'router_status_session';
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -102,12 +103,19 @@ export function createApp(
 		clientIp?: (request: Request) => string;
 		webRoot?: string;
 		discover?: typeof discoverModels;
+		publicStatus?: ReturnType<typeof createPublicStatusCache>;
 	} = {},
 ) {
 	const { config, db } = services;
 	const app = new Hono();
 	const isRateLimited = createRateLimiter();
 	const discover = options.discover ?? discoverModels;
+	const publicStatus = options.publicStatus ?? createPublicStatusCache(services);
+
+	function refreshChecks() {
+		scheduler.refresh();
+		void publicStatus.refreshHistorical();
+	}
 
 	app.onError(() => {
 		console.error('API request failed');
@@ -132,11 +140,11 @@ export function createApp(
 		return next();
 	});
 
-	app.get('/api/public/summary', (c) => c.json(getSummary(services)));
-	app.get('/api/public/overview', (c) => {
+	app.get('/api/public/summary', (c) => c.json(publicStatus.summary()));
+	app.get('/api/public/overview', async (c) => {
 		const window = (c.req.query('window') || '24h') as WindowKey;
 		if (!(WINDOWS as readonly string[]).includes(window)) return c.json({ error: 'Invalid window' }, 400);
-		return c.json(getOverview(services, window));
+		return c.json(await publicStatus.overview(window));
 	});
 	app.get('/api/public/probe-detail', (c) => {
 		const window = (c.req.query('window') || '5h') as WindowKey;
@@ -237,7 +245,7 @@ export function createApp(
 		const id = `${body.type}:${model}`;
 		if (getCheckById(services, id)) return c.json({ error: 'Already exists' }, 409);
 		createCheck(services, { id, type: body.type, model, target: config.routerBaseUrl, enabled: body.enabled === false ? 0 : 1 });
-		scheduler.refresh();
+		refreshChecks();
 		return c.json({ ok: true, id });
 	});
 	app.patch('/api/admin/checks', async (c) => {
@@ -263,7 +271,7 @@ export function createApp(
 			...(hasEnabled ? { enabled: body.enabled } : {}),
 			...(hasInterval ? { interval_seconds: interval } : {}),
 		});
-		scheduler.refresh();
+		refreshChecks();
 		return c.json({ ok: true });
 	});
 	app.patch('/api/admin/checks/batch', async (c) => {
@@ -288,7 +296,7 @@ export function createApp(
 		}
 
 		setCheckIntervals(services, ids, parsed.value);
-		scheduler.refresh();
+		refreshChecks();
 		return c.json({ ok: true, updated: ids.length });
 	});
 	app.delete('/api/admin/checks', async (c) => {
@@ -299,7 +307,7 @@ export function createApp(
 		if (!check) return c.json({ error: 'Not found' }, 404);
 		if (!isModelType(check.type)) return c.json({ error: 'Only model checks can be deleted' }, 400);
 		deleteCheck(services, id);
-		scheduler.refresh();
+		refreshChecks();
 		return c.json({ ok: true });
 	});
 	app.get('/api/admin/models', async (c) => {
@@ -323,7 +331,7 @@ export function createApp(
 			checks.set(`${row.type}:${model}`, { model, type: row.type });
 		}
 		saveSelection(services, [...checks.values()]);
-		scheduler.refresh();
+		refreshChecks();
 		return c.json({ ok: true });
 	});
 

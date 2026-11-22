@@ -6,6 +6,7 @@ export const MAX_CHECK_INTERVAL_SECONDS = 7 * 24 * 60 * 60;
 const MODEL_TYPES = new Set(['model', 'rerank', 'systemone', 'decisions']);
 
 type IntervalCheck = Pick<CheckRow, 'id' | 'type' | 'interval_seconds'>;
+type DefaultIntervals = { config: { globalping: { intervalSeconds: number }; cloudProbe: { intervalSeconds: number } } };
 
 export function isModelCheck(check: Pick<CheckRow, 'type'>): boolean {
 	return MODEL_TYPES.has(check.type);
@@ -15,7 +16,7 @@ export function defaultIntervalSeconds({ config }: Services, check: Pick<CheckRo
 	return check.type === 'head' ? config.globalping.intervalSeconds : config.cloudProbe.intervalSeconds;
 }
 
-export function effectiveIntervalSeconds(services: Services, check: IntervalCheck): number {
+export function effectiveIntervalSeconds(services: DefaultIntervals, check: IntervalCheck): number {
 	if (check.type === 'head') return services.config.globalping.intervalSeconds;
 	const configured = check.interval_seconds;
 	return typeof configured === 'number' && Number.isFinite(configured) && configured > 0

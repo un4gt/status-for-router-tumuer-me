@@ -14,7 +14,11 @@ export function regionCoordinates(region: Pick<RegionDefinition, 'id' | 'lat' | 
 	return COORDINATES[region.id] ?? null;
 }
 
-export function getTopology(config: Config) {
+export function getTopology(config: {
+	globeTarget: Config['globeTarget'];
+	globalping: Pick<Config['globalping'], 'intervalSeconds'>;
+	cloudProbe: Pick<Config['cloudProbe'], 'intervalSeconds'>;
+}) {
 	return {
 		target: config.globeTarget,
 		intervals: { network: config.globalping.intervalSeconds * 1000, model: config.cloudProbe.intervalSeconds * 1000 },

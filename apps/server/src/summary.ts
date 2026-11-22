@@ -1,31 +1,20 @@
-import type { Services } from './db';
-import { listChecks } from './db';
-
-type StatsRow = {
-	check_id: string;
-	region_id: string;
-	total_5h: number;
-	success_5h: number;
-	total_24h: number;
-	success_24h: number;
-	total_7d: number;
-	success_7d: number;
-	total_30d: number;
-	success_30d: number;
-};
-
-type LastRow = { check_id: string; region_id: string; ts: number; success: number; latency_ms: number | null };
+import { listChecks, type Services } from './db';
 
 export type WindowKey = '5h' | '24h' | '7d' | '30d';
-
-const WINDOWS: Record<WindowKey, number> = {
-	'5h': 5 * 60 * 60 * 1000,
-	'24h': 24 * 60 * 60 * 1000,
-	'7d': 7 * 24 * 60 * 60 * 1000,
-	'30d': 30 * 24 * 60 * 60 * 1000,
-};
-
 export type AvailabilityStats = { success_count: number; total_count: number; availability: number | null };
+
+const HOUR_MS = 3_600_000;
+const WINDOWS: Record<WindowKey, number> = {
+	'5h': 5 * HOUR_MS,
+	'24h': 24 * HOUR_MS,
+	'7d': 7 * 24 * HOUR_MS,
+	'30d': 30 * 24 * HOUR_MS,
+};
+const WINDOWS_LONGEST_FIRST = ['30d', '7d', '24h', '5h'] as const;
+
+type Counts = Pick<AvailabilityStats, 'success_count' | 'total_count'>;
+type RegionCounts = Counts & { check_id: string; region_id: string };
+type LastResult = { check_id: string; region_id: string; ts: number; success: number; latency_ms: number | null };
 
 export function getWindowStarts(nowMs = Date.now()) {
 	return {
@@ -35,7 +24,7 @@ export function getWindowStarts(nowMs = Date.now()) {
 			'24h': nowMs - WINDOWS['24h'],
 			'7d': nowMs - WINDOWS['7d'],
 			'30d': nowMs - WINDOWS['30d'],
-		} as Record<WindowKey, number>,
+		},
 	};
 }
 
@@ -48,95 +37,75 @@ export function emptyStats(): Record<WindowKey, AvailabilityStats> {
 	};
 }
 
-function statsFromRow(row: StatsRow | undefined): Record<WindowKey, AvailabilityStats> {
-	const out = emptyStats();
-	for (const window of Object.keys(WINDOWS) as WindowKey[]) {
-		const success = Number((row as any)?.[`success_${window}`] ?? 0);
-		const total = Number((row as any)?.[`total_${window}`] ?? 0);
-		out[window] = { success_count: success, total_count: total, availability: total > 0 ? success / total : null };
-	}
-	return out;
+function availability({ success_count, total_count }: Counts): AvailabilityStats {
+	return { success_count, total_count, availability: total_count > 0 ? success_count / total_count : null };
 }
 
-function addStats(target: Record<WindowKey, AvailabilityStats>, row: StatsRow) {
-	for (const window of Object.keys(WINDOWS) as WindowKey[]) {
-		target[window].success_count += Number((row as any)[`success_${window}`] ?? 0);
-		target[window].total_count += Number((row as any)[`total_${window}`] ?? 0);
-	}
-}
-
-function finalizeStats(stats: Record<WindowKey, AvailabilityStats>) {
-	for (const window of Object.keys(WINDOWS) as WindowKey[]) {
-		const item = stats[window];
-		item.availability = item.total_count > 0 ? item.success_count / item.total_count : null;
-	}
-	return stats;
-}
-
-export function getSummary(services: Services, now = Date.now()) {
-	const { nowMs, starts } = getWindowStarts(now);
-
+export function getSummary(services: Pick<Services, 'db'>, now = Date.now()) {
+	const { db } = services;
+	const { starts } = getWindowStarts(now);
 	const checks = listChecks(services);
-	if (checks.length === 0) return { generated_at: nowMs, checks: [] as any[] };
+	if (checks.length === 0) return { generated_at: now, checks: [] };
 
-	const oldest = starts['30d'];
-	const rows = services.db
-		.query<StatsRow, number[]>(
-			`SELECT
-       results.check_id,
-       results.region_id,
-       SUM(CASE WHEN results.ts >= ? THEN 1 ELSE 0 END) AS total_5h,
-       SUM(CASE WHEN results.ts >= ? THEN results.success ELSE 0 END) AS success_5h,
-       SUM(CASE WHEN results.ts >= ? THEN 1 ELSE 0 END) AS total_24h,
-       SUM(CASE WHEN results.ts >= ? THEN results.success ELSE 0 END) AS success_24h,
-       SUM(CASE WHEN results.ts >= ? THEN 1 ELSE 0 END) AS total_7d,
-       SUM(CASE WHEN results.ts >= ? THEN results.success ELSE 0 END) AS success_7d,
-       SUM(CASE WHEN results.ts >= ? THEN 1 ELSE 0 END) AS total_30d,
-       SUM(CASE WHEN results.ts >= ? THEN results.success ELSE 0 END) AS success_30d
-     FROM results
-     JOIN checks ON checks.id = results.check_id AND checks.provider = results.source
-     WHERE results.ts >= ?
-     GROUP BY results.check_id, results.region_id`,
+	const statsByCheck = new Map<string, Map<string, Record<WindowKey, AvailabilityStats>>>();
+
+	// The leading partial hour uses raw rows to preserve the exact rolling window.
+	const countByRegion = db.query<RegionCounts, [number, number, number]>(
+		`WITH counts AS (
+			SELECT h.check_id, h.region_id, SUM(h.total_count) AS total_count, SUM(h.success_count) AS success_count
+			FROM result_hourly_counts h
+			JOIN checks c ON c.id = h.check_id AND c.provider = h.source
+			WHERE h.hour >= ?
+			GROUP BY h.check_id, h.region_id
+			UNION ALL
+			SELECT r.check_id, r.region_id, COUNT(*), SUM(r.success)
+			FROM results r INDEXED BY idx_results_ts
+			JOIN checks c ON c.id = r.check_id AND c.provider = r.source
+			WHERE r.ts >= ? AND r.ts < ?
+			GROUP BY r.check_id, r.region_id
 		)
-		.all(starts['5h'], starts['5h'], starts['24h'], starts['24h'], starts['7d'], starts['7d'], starts['30d'], starts['30d'], oldest);
-
-	const statsByCheck = new Map<string, Record<WindowKey, AvailabilityStats>>();
-	const statsByCheckRegion = new Map<string, Record<string, Record<WindowKey, AvailabilityStats>>>();
-	for (const row of rows) {
-		if (!statsByCheck.has(row.check_id)) statsByCheck.set(row.check_id, emptyStats());
-		addStats(statsByCheck.get(row.check_id)!, row);
-		if (!statsByCheckRegion.has(row.check_id)) statsByCheckRegion.set(row.check_id, {});
-		statsByCheckRegion.get(row.check_id)![row.region_id] = statsFromRow(row);
+		SELECT check_id, region_id, SUM(total_count) AS total_count, SUM(success_count) AS success_count
+		FROM counts GROUP BY check_id, region_id ORDER BY check_id, region_id`,
+	);
+	for (const window of WINDOWS_LONGEST_FIRST) {
+		const from = starts[window];
+		const firstFullHour = Math.ceil(from / HOUR_MS);
+		for (const row of countByRegion.all(firstFullHour, from, firstFullHour * HOUR_MS)) {
+			let byRegion = statsByCheck.get(row.check_id);
+			if (!byRegion) statsByCheck.set(row.check_id, (byRegion = new Map()));
+			let stats = byRegion.get(row.region_id);
+			if (!stats) byRegion.set(row.region_id, (stats = emptyStats()));
+			stats[window] = availability(row);
+		}
 	}
 
-	const lastRows = services.db
-		.query<LastRow, number[]>(
-			`SELECT r.check_id, r.region_id, r.ts, r.success, r.latency_ms
-			 FROM results r
-			 JOIN checks c ON c.id = r.check_id AND c.provider = r.source
-			 JOIN (
-			   SELECT r.check_id, r.region_id, MAX(r.ts) AS ts
-			   FROM results r
-			   JOIN checks c ON c.id = r.check_id AND c.provider = r.source
-			   WHERE r.ts >= ?
-			   GROUP BY r.check_id, r.region_id
-			 ) latest ON latest.check_id = r.check_id AND latest.region_id = r.region_id AND latest.ts = r.ts
-			 WHERE r.ts >= ?`,
+	const latest = db.query<LastResult, [string, string, string, number]>(
+		`SELECT check_id, region_id, ts, success, latency_ms FROM results
+		WHERE check_id = ?1 AND source = ?2 AND region_id = ?3 AND ts = (
+			SELECT MAX(ts) FROM results WHERE check_id = ?1 AND source = ?2 AND region_id = ?3 AND ts >= ?4
 		)
-		.all(oldest, oldest);
-	const lastByCheck = new Map<string, LastRow>();
-	const lastByCheckRegion = new Map<string, Record<string, LastRow>>();
-	for (const row of lastRows) {
-		if (!lastByCheckRegion.has(row.check_id)) lastByCheckRegion.set(row.check_id, {});
-		lastByCheckRegion.get(row.check_id)![row.region_id] = row;
-		const current = lastByCheck.get(row.check_id);
-		if (!current || row.ts > current.ts) lastByCheck.set(row.check_id, row);
-	}
-
-	const out = [];
-	for (const check of checks) {
-		const last = lastByCheck.get(check.id);
-		out.push({
+		ORDER BY id`,
+	);
+	const summaries = checks.map((check) => {
+		const stats = emptyStats();
+		const byRegion = statsByCheck.get(check.id) ?? new Map<string, Record<WindowKey, AvailabilityStats>>();
+		const lastByRegion: Array<[string, LastResult]> = [];
+		let last: LastResult | null = null;
+		for (const [regionId, regionalStats] of byRegion) {
+			for (const window of WINDOWS_LONGEST_FIRST) {
+				stats[window].total_count += regionalStats[window].total_count;
+				stats[window].success_count += regionalStats[window].success_count;
+			}
+			const results = latest.all(check.id, check.provider, regionId, starts['30d']);
+			if (results.length === 0) continue;
+			// A historical import may contain several rows at the same timestamp.
+			lastByRegion.push([regionId, results.at(-1)!]);
+			const first = results[0];
+			if (!last || first.ts > last.ts) last = first;
+		}
+		for (const window of WINDOWS_LONGEST_FIRST) stats[window] = availability(stats[window]);
+		const lastStatus: 'success' | 'failure' | null = last ? (last.success === 1 ? 'success' : 'failure') : null;
+		return {
 			id: check.id,
 			type: check.type,
 			target: check.target,
@@ -145,12 +114,17 @@ export function getSummary(services: Services, now = Date.now()) {
 			provider: check.provider,
 			interval_seconds: check.interval_seconds,
 			last_checked_at: last?.ts ?? null,
-			last_status: last ? (last.success === 1 ? 'success' : 'failure') : null,
-			stats: finalizeStats(statsByCheck.get(check.id) ?? emptyStats()),
-			stats_by_region: statsByCheckRegion.get(check.id) ?? {},
-			last_by_region: lastByCheckRegion.get(check.id) ?? {},
-		});
-	}
+			last_status: lastStatus,
+			stats,
+			stats_by_region: Object.fromEntries(byRegion),
+			last_by_region: Object.fromEntries(lastByRegion),
+		};
+	});
+	return { generated_at: now, checks: summaries };
+}
 
-	return { generated_at: nowMs, checks: out };
+export function getSummaryCheckSettings({ checks }: ReturnType<typeof getSummary>) {
+	return JSON.stringify(checks.map(({ id, type, target, model, enabled, provider, interval_seconds }) => [
+		id, type, target, model, enabled, provider, interval_seconds,
+	]));
 }

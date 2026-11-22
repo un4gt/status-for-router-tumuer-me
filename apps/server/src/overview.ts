@@ -1,4 +1,5 @@
-import { getMeta, listChecks, type Services } from './db';
+import type { Config } from './config';
+import { getMeta, type Services } from './db';
 import { effectiveIntervalSeconds } from './intervals';
 import { getSummary, getWindowStarts, type AvailabilityStats, type WindowKey } from './summary';
 import { getBucketMs } from './timeseries';
@@ -69,6 +70,11 @@ export type SourceStatus = {
 };
 
 type SummaryCheck = ReturnType<typeof getSummary>['checks'][number];
+type OverviewConfig = Pick<Config, 'monitoringMode' | 'regions' | 'globeTarget'> & {
+	globalping: Pick<Config['globalping'], 'intervalSeconds' | 'healthPath' | 'modelsPath'>;
+	cloudProbe: Pick<Config['cloudProbe'], 'intervalSeconds' | 'configured'>;
+};
+type OverviewServices = { db: Services['db']; config: OverviewConfig };
 type BucketRow = {
 	check_id: string;
 	region_id: string;
@@ -77,16 +83,11 @@ type BucketRow = {
 	success_count: number;
 	avg_latency_ms: number | null;
 };
-type P95Row = { check_id?: string; region_id?: string; p95: number | null };
+type LatencyCounts = Map<number, number>;
+type LatencyCountRow = { check_id: string; region_id: string; latency_ms: number; sample_count: number };
 
 const MODEL_TYPES = new Set(['model', 'rerank', 'systemone', 'decisions']);
 const NETWORK_IDS = new Set(['net:root', 'net:health', 'net:models']);
-const WINDOW_MS: Record<WindowKey, number> = {
-	'5h': 5 * 60 * 60 * 1000,
-	'24h': 24 * 60 * 60 * 1000,
-	'7d': 7 * 24 * 60 * 60 * 1000,
-	'30d': 30 * 24 * 60 * 60 * 1000,
-};
 
 function emptyAvailability(): AvailabilityStats {
 	return { success_count: 0, total_count: 0, availability: null };
@@ -148,7 +149,7 @@ function makeSeries(points: SeriesPoint[], from: number, to: number, bucketMs: n
 }
 
 function loadSeries(
-	services: Services,
+	services: Pick<Services, 'db'>,
 	from: number,
 	to: number,
 	bucketMs: number,
@@ -167,7 +168,7 @@ function loadSeries(
 			   COUNT(*) AS total_count,
 			   SUM(results.success) AS success_count,
 			   AVG(results.latency_ms) AS avg_latency_ms
-			 FROM results
+			 FROM results INDEXED BY idx_results_overview
 			 JOIN checks ON checks.id = results.check_id AND checks.provider = results.source
 			 WHERE results.ts >= ? AND results.ts <= ? AND ${typeFilter}
 			 GROUP BY results.check_id, results.region_id, bucket_ts
@@ -193,63 +194,68 @@ function loadSeries(
 	return out;
 }
 
-function p95RankExpression(): string {
-	return `MIN(cnt, CAST(cnt * 0.95 AS INTEGER) + CASE WHEN cnt * 0.95 > CAST(cnt * 0.95 AS INTEGER) THEN 1 ELSE 0 END)`;
+function percentile95(counts: LatencyCounts): number {
+	let samples = 0;
+	for (const count of counts.values()) samples += count;
+	let rank = Math.ceil(samples * 0.95);
+	for (const [latency, count] of [...counts].sort(([a], [b]) => a - b)) {
+		rank -= count;
+		if (rank <= 0) return Math.round(latency);
+	}
+	throw new Error('Cannot calculate p95 without latency samples');
 }
 
-export function loadP95(
-	services: Services,
-	from: number,
-	to: number,
-	group: 'check' | 'check_region' | 'head_region',
-): Map<string, number> {
-	const partition =
-		group === 'check' ? 'results.check_id' : group === 'head_region' ? 'results.region_id' : 'results.check_id, results.region_id';
-	const select =
-		group === 'head_region'
-			? 'results.region_id,'
-			: group === 'check'
-				? 'results.check_id,'
-				: 'results.check_id, results.region_id,';
-	const groupBy = group === 'head_region' ? 'region_id' : group === 'check' ? 'check_id' : 'check_id, region_id';
-	const typeFilter = group === 'head_region' ? "AND checks.type = 'head' AND checks.id IN ('net:root','net:health','net:models')" : '';
+function loadP95(services: Pick<Services, 'db'>, from: number, to: number, networkIds: Set<string>) {
 	const rows = services.db
-		.query<P95Row, (string | number)[]>(
-			`WITH ranked AS (
-			   SELECT
-			     ${select}
-			     results.latency_ms,
-			     ROW_NUMBER() OVER (PARTITION BY ${partition} ORDER BY results.latency_ms) AS rn,
-			     COUNT(*) OVER (PARTITION BY ${partition}) AS cnt
-			   FROM results
-			   JOIN checks ON checks.id = results.check_id AND checks.provider = results.source
-			   WHERE results.ts >= ? AND results.ts <= ? AND results.latency_ms IS NOT NULL ${typeFilter}
-			 )
-			 SELECT ${groupBy},
-			        MAX(CASE WHEN rn = ${p95RankExpression()} THEN latency_ms END) AS p95
-			 FROM ranked
-			 GROUP BY ${groupBy}`,
+		.query<LatencyCountRow, [number, number]>(
+			`SELECT results.check_id, results.region_id, results.latency_ms, COUNT(*) AS sample_count
+			FROM results INDEXED BY idx_results_overview
+			JOIN checks ON checks.id = results.check_id AND checks.provider = results.source
+			WHERE results.ts >= ? AND results.ts <= ? AND results.latency_ms IS NOT NULL
+			GROUP BY results.check_id, results.region_id, results.latency_ms
+			ORDER BY results.check_id, results.region_id, results.latency_ms`,
 		)
 		.all(from, to);
-	const out = new Map<string, number>();
-	for (const row of rows) {
-		if (row.p95 === null || row.p95 === undefined) continue;
-		const key =
-			group === 'head_region'
-				? String(row.region_id ?? '')
-				: group === 'check'
-					? String(row.check_id ?? '')
-					: `${row.check_id ?? ''}|${row.region_id ?? ''}`;
-		out.set(key, Math.round(Number(row.p95)));
+
+	// Retain the frequency of each exact latency so all three percentiles use the original samples.
+	const byCheck = new Map<string, LatencyCounts>();
+	const byHeadRegion = new Map<string, LatencyCounts>();
+	const checkRegion = new Map<string, Map<string, number>>();
+	const regionalCounts: LatencyCounts = new Map();
+
+	function addCount(groups: Map<string, LatencyCounts>, key: string, latency: number, count: number) {
+		let counts = groups.get(key);
+		if (!counts) groups.set(key, (counts = new Map()));
+		counts.set(latency, (counts.get(latency) ?? 0) + count);
 	}
-	return out;
+
+	let previous: LatencyCountRow | undefined;
+	function finishRegion({ check_id, region_id }: LatencyCountRow) {
+		let regions = checkRegion.get(check_id);
+		if (!regions) checkRegion.set(check_id, (regions = new Map()));
+		regions.set(region_id, percentile95(regionalCounts));
+		regionalCounts.clear();
+	}
+
+	for (const row of rows) {
+		if (previous && (previous.check_id !== row.check_id || previous.region_id !== row.region_id)) finishRegion(previous);
+		const latency = Number(row.latency_ms);
+		regionalCounts.set(latency, (regionalCounts.get(latency) ?? 0) + row.sample_count);
+		addCount(byCheck, row.check_id, latency, row.sample_count);
+		if (networkIds.has(row.check_id)) addCount(byHeadRegion, row.region_id, latency, row.sample_count);
+		previous = row;
+	}
+	if (previous) finishRegion(previous);
+	const toPercentiles = (groups: Map<string, LatencyCounts>) =>
+		new Map([...groups].map(([key, counts]) => [key, percentile95(counts)]));
+	return { checkRegion, check: toPercentiles(byCheck), headRegion: toPercentiles(byHeadRegion) };
 }
 
 function regionStats(
 	check: SummaryCheck,
 	regionId: string,
 	window: WindowKey,
-	p95ByCheckRegion: Map<string, number>,
+	p95ByCheckRegion: Map<string, Map<string, number>>,
 	seriesByCheck: Map<string, Map<string, SeriesPoint[]>>,
 	from: number,
 	to: number,
@@ -258,7 +264,7 @@ function regionStats(
 	const availabilityStats = check.stats_by_region[regionId]?.[window] ?? emptyAvailability();
 	const last = check.last_by_region[regionId];
 	const points = seriesByCheck.get(check.id)?.get(regionId) ?? [];
-	const p95 = p95ByCheckRegion.get(`${check.id}|${regionId}`) ?? null;
+	const p95 = p95ByCheckRegion.get(check.id)?.get(regionId) ?? null;
 	const lastStatus = last ? (last.success === 1 ? 'success' : 'failure') : null;
 	return {
 		status: availabilityStatus(availabilityStats.availability, lastStatus, availabilityStats.total_count),
@@ -274,7 +280,7 @@ function regionStats(
 	};
 }
 
-function sourceStatus(services: Services, key: string, configured: boolean): SourceStatus {
+function sourceStatus(services: Pick<Services, 'db'>, key: string, configured: boolean): SourceStatus {
 	const lastSync = Number(getMeta(services, `source:${key}:last_run_at`) ?? getMeta(services, `source:${key}:last_success_at`));
 	const lastError = getMeta(services, `source:${key}:last_error`);
 	const lastWarning = getMeta(services, `source:${key}:last_warning`);
@@ -286,13 +292,13 @@ function sourceStatus(services: Services, key: string, configured: boolean): Sou
 	};
 }
 
-function endpointMeta(services: Services, checkId: string): { label: string; method: 'HEAD' | 'GET'; path: string } {
+function endpointMeta(services: OverviewServices, checkId: string): { label: string; method: 'HEAD' | 'GET'; path: string } {
 	if (checkId === 'net:root') return { label: 'HEAD /', method: 'HEAD', path: '/' };
 	if (checkId === 'net:health') return { label: `GET ${services.config.globalping.healthPath}`, method: 'GET', path: services.config.globalping.healthPath };
 	return { label: `GET ${services.config.globalping.modelsPath}`, method: 'GET', path: services.config.globalping.modelsPath };
 }
 
-export function getSources(services: Services): Record<string, SourceStatus> {
+export function getSources(services: OverviewServices): Record<string, SourceStatus> {
 	return {
 		globalping: sourceStatus(services, 'globalping', true),
 		cloudprobe: sourceStatus(services, 'cloudprobe', services.config.cloudProbe.configured),
@@ -301,8 +307,12 @@ export function getSources(services: Services): Record<string, SourceStatus> {
 	};
 }
 
-export function getOverview(services: Services, window: WindowKey = '24h', now = Date.now()) {
-	const summary = getSummary(services, now);
+export function getOverview(
+	services: OverviewServices,
+	window: WindowKey = '24h',
+	now = Date.now(),
+	summary = getSummary(services, now),
+) {
 	const checks = summary.checks;
 	const from = getWindowStarts(now).starts[window];
 	const to = now;
@@ -316,9 +326,8 @@ export function getOverview(services: Services, window: WindowKey = '24h', now =
 	const modelBucketMs = getBucketMs(window, { minBucketMs: modelMinSeconds * 1000 });
 	const networkSeries = loadSeries(services, from, to, gatewayBucketMs, 'head');
 	const modelSeries = loadSeries(services, from, to, modelBucketMs, 'model');
-	const p95CheckRegion = loadP95(services, from, to, 'check_region');
-	const p95Check = loadP95(services, from, to, 'check');
-	const p95HeadRegion = loadP95(services, from, to, 'head_region');
+	const networkIds = new Set(networkChecks.filter((check) => check.type === 'head').map((check) => check.id));
+	const { checkRegion: p95CheckRegion, check: p95Check, headRegion: p95HeadRegion } = loadP95(services, from, to, networkIds);
 
 	const gatewayRegionCards: GatewayRegion[] = services.config.regions.map((region) => {
 		let total = 0;

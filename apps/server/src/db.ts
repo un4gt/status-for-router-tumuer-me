@@ -89,7 +89,7 @@ export function initializeChecks({ db, config }: Services) {
 	})();
 }
 
-export function listChecks({ db }: Services): CheckRow[] {
+export function listChecks({ db }: Pick<Services, 'db'>): CheckRow[] {
 	return db.query<CheckRow, []>('SELECT * FROM checks ORDER BY type ASC, id ASC').all();
 }
 
@@ -225,7 +225,7 @@ export function getLastResultForCheck(
 		.get(id);
 }
 
-export function getMeta({ db }: Services, key: string): string | null {
+export function getMeta({ db }: Pick<Services, 'db'>, key: string): string | null {
 	const row = db.query<{ value: string }, [string]>('SELECT value FROM meta WHERE key=?').get(key);
 	return row?.value ?? null;
 }

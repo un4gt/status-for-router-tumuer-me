@@ -96,4 +96,28 @@ describe('overview aggregation', () => {
 		expect(overview.models).toEqual([]);
 		expect(overview.sources.cloudprobe.configured).toBe(false);
 	});
+
+	test('computes global and regional p95 with the original frequency of repeated latencies', () => {
+		const services = fixture({ monitoringMode: 'live' });
+		seedNetwork(services, 'net:root', 'tokyo', new Array(19).fill(100), new Array(19).fill(1));
+		seedNetwork(services, 'net:health', 'tokyo', [1000], [0]);
+		saveSelection(services, [{ model: 'repeat', type: 'model' }]);
+		for (let index = 0; index < 20; index++) {
+			insertResult(services, {
+				check_id: 'model:repeat',
+				ts: NOW - index * 1000,
+				success: index < 19 ? 1 : 0,
+				latency_ms: index < 19 ? 100 : 1200,
+				source: 'cloudprobe',
+				region_id: index < 19 ? 'tokyo' : 'beijing',
+			});
+		}
+		const overview = getOverview(services, '24h', NOW);
+		expect(overview.gateway.regions.find((region) => region.id === 'tokyo')!.p95_ms).toBe(100);
+		expect(overview.gateway.endpoints.find((endpoint) => endpoint.id === 'net:health')!.regions.tokyo.p95_ms).toBe(1000);
+		expect(overview.models[0]).toMatchObject({
+			p95_ms: 100,
+			regions: { tokyo: { p95_ms: 100 }, beijing: { p95_ms: 1200 } },
+		});
+	});
 });

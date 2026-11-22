@@ -1,13 +1,13 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createApp } from '../src/app';
-import { getCheckById, listChecks, saveSelection } from '../src/db';
+import { getCheckById, insertResult, listChecks, saveSelection, setMeta } from '../src/db';
 import { signJwt } from '../src/jwt';
 import { ModelSyncError } from '../src/models';
 import { createRateLimiter } from '../src/rateLimit';
 import { createScheduler } from '../src/scheduler';
-import { fixture, temporaryDirectory } from './helpers';
+import { fixture, onCleanup, temporaryDirectory } from './helpers';
 
 const json = (body: unknown) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const fakeRun = async (_: unknown, options?: { triggeredBy: 'manual' | 'scheduled' }) => ({
@@ -73,6 +73,40 @@ describe('HTTP API', () => {
 			expect(await series.json()).toMatchObject({ check_id: 'net:root', window, series: [] });
 		}
 		expect((await app.request('/api/public/timeseries?type=head&window=invalid')).status).toBe(400);
+	});
+	test('public overview shares its snapshot until a manual run or settings update commits', async () => {
+		const now = Date.UTC(2026, 10, 23, 0, 1, 1);
+		const time = spyOn(Date, 'now').mockReturnValue(now);
+		onCleanup(() => time.mockRestore());
+		const services = fixture({ monitoringMode: 'live' });
+		saveSelection(services, [{ model: 'cached', type: 'model' }]);
+		const ts = Date.now() - 1000;
+		const app = createApp(services, createScheduler(services, async () => {
+			insertResult(services, { check_id: 'model:cached', ts, success: 1, latency_ms: 120, source: 'cloudprobe', region_id: 'tokyo' });
+			setMeta(services, 'source:cloudprobe:last_run_at', String(ts));
+			return { ok: true };
+		}));
+		const overview = async (window = '5h') => (await app.request(`/api/public/overview?window=${window}`)).json();
+		const first = await overview();
+		time.mockReturnValue(now + 1000);
+		expect(await overview()).toEqual(first);
+		expect((await overview('24h')).generated_at).toBe(first.generated_at);
+		expect((await (await app.request('/api/public/summary')).json()).generated_at).toBe(first.generated_at);
+		expect(first.models[0].total_count).toBe(0);
+
+		const headers = { cookie: (await login(app)).split(';')[0], 'content-type': 'application/json' };
+		expect((await app.request('/api/admin/run', { method: 'POST', headers })).status).toBe(200);
+		const collected = await overview();
+		expect(collected.generated_at).toBe(now + 1000);
+		expect(collected.models[0]).toMatchObject({ total_count: 1, last_checked_at: ts, p95_ms: 120 });
+		expect(collected.sources.cloudprobe.last_sync_at).toBe(ts);
+		const changed = await app.request('/api/admin/checks', {
+			method: 'PATCH',
+			headers,
+			body: JSON.stringify({ id: 'model:cached', interval_seconds: 600 }),
+		});
+		expect(changed.status).toBe(200);
+		expect((await overview()).models[0].probe_interval_ms).toBe(600_000);
 	});
 	test('validates the complete selection before changing checks and handles upstream failures separately from login', async () => {
 		const services = fixture();

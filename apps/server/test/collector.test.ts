@@ -105,6 +105,8 @@ describe('collection orchestration', () => {
 
 	test('mock mode seeds deterministic history and records its source', async () => {
 		const services = fixture({ monitoringMode: 'mock' });
+		// A single region still exercises the full history without making the fixture depend on fleet size.
+		services.config.regions = services.config.regions.slice(0, 1);
 		const result = await runCollection(services, { triggeredBy: 'manual', now: () => NOW });
 		expect(result.sources.mock?.ok).toBe(true);
 		expect(Number(getMeta(services, 'source:mock:last_run_at'))).toBe(NOW);
