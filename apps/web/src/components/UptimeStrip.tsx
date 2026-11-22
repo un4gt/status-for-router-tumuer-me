@@ -42,13 +42,30 @@ export function bucketize(series: Series): Bucket[] {
 }
 
 type Tone = 'ok' | 'warn' | 'crit' | 'none' | 'pending';
-function toneOf(bucket: Bucket): Tone {
+export function toneOf(bucket: Bucket): Tone {
 	if (bucket.availability === null) return bucket.beforeData ? 'pending' : 'none';
 	if (bucket.availability >= 0.999) return 'ok';
 	if (bucket.availability >= 0.95) return 'warn';
 	return 'crit';
 }
 const FILL: Record<Tone, string> = { ok: v('okFill'), warn: v('warnFill'), crit: v('critFill'), none: v('noneFill'), pending: v('surface3') };
+
+export function describeTimeline(buckets: Bucket[], label: string) {
+	const measured = buckets.filter((bucket) => bucket.total > 0);
+	const failed = measured.filter((bucket) => (bucket.availability ?? 1) < 0.999).length;
+	return measured.length ? `${label}：${measured.length} 个时段有数据，其中 ${failed} 个时段有失败` : `${label}：暂无检测数据`;
+}
+
+export function formatBucketTooltip(bucket: Bucket, step: number) {
+	const time = `${shortTime.format(bucket.ts)} – ${shortTime.format(bucket.ts + step)}`;
+	if (bucket.total > 0) {
+		const availability = ((bucket.availability ?? 0) * 100).toFixed(1);
+		const latency = bucket.latency === null ? '' : ` · ${formatLatency(bucket.latency)}`;
+		return { time, detail: `${bucket.success} / ${bucket.total} 次成功 · ${availability}%${latency}` };
+	}
+	if (bucket.beforeData) return { time, detail: '尚未开始采集' };
+	return { time, detail: bucket.future ? '本时段尚无检测' : '该时段没有检测记录' };
+}
 
 /**
  * One SVG per row with a single shared readout. Healthy buckets are short and
@@ -86,14 +103,10 @@ export const UptimeStrip = memo(function UptimeStrip({
 	const fit = width > 0 ? Math.max(1, Math.floor((width + gap) / (minBar + gap))) : all.length;
 	const buckets = all.length > fit ? all.slice(all.length - fit) : all;
 	const barWidth = buckets.length ? (width - gap * (buckets.length - 1)) / buckets.length : 0;
-	const summary = useMemo(() => {
-		const measured = all.filter((bucket) => bucket.total > 0);
-		const bad = measured.filter((bucket) => (bucket.availability ?? 1) < 0.999).length;
-		return measured.length ? `${label}：${measured.length} 个时段有数据，其中 ${bad} 个时段有失败` : `${label}：暂无检测数据`;
-	}, [all, label]);
+	const summary = useMemo(() => describeTimeline(all, label), [all, label]);
 
 	const active = hover !== null ? buckets[hover] : null;
-	const step = series?.bucket_ms ?? 0;
+	const tooltip = active && formatBucketTooltip(active, series?.bucket_ms ?? 0);
 	const rest = Math.round(height * 0.62);
 
 	return (
@@ -131,7 +144,7 @@ export const UptimeStrip = memo(function UptimeStrip({
 					})}
 				</svg>
 			)}
-			{active && (
+			{tooltip && (
 				<Box
 					role="tooltip"
 					className="num"
@@ -153,18 +166,8 @@ export const UptimeStrip = memo(function UptimeStrip({
 						boxShadow: '0 8px 24px -8px rgba(0, 0, 0, 0.35)',
 					}}
 				>
-					<div style={{ opacity: 0.7 }}>
-						{shortTime.format(active.ts)} – {shortTime.format(active.ts + step)}
-					</div>
-					<div>
-						{active.total > 0
-							? `${active.success} / ${active.total} 次成功 · ${((active.availability ?? 0) * 100).toFixed(1)}%${active.latency === null ? '' : ` · ${formatLatency(active.latency)}`}`
-							: active.beforeData
-								? '尚未开始采集'
-								: active.future
-									? '本时段尚无检测'
-									: '该时段没有检测记录'}
-					</div>
+					<div style={{ opacity: 0.7 }}>{tooltip.time}</div>
+					<div>{tooltip.detail}</div>
 				</Box>
 			)}
 		</Box>

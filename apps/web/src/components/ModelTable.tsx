@@ -8,8 +8,8 @@ import { formatLatency, formatPercent } from '../format';
 import { modelStats, modelStatus } from '../status';
 import { ModelIcon } from './ModelIcon';
 import { ModelName } from './ModelName';
+import { ModelTimeline } from './ModelTimeline';
 import { StatusGlyph } from './StatusBadge';
-import { UptimeStrip } from './UptimeStrip';
 import { Icon, ChevronRight } from '../design/icons';
 
 /** Shared column template so the header and every row line up. */
@@ -66,6 +66,7 @@ const ModelRow = memo(function ModelRow({
 	const hasData = stats.total_count > 0;
 	const bad = status === 'degraded' || status === 'outage';
 	const regionLabel = region === 'all' ? null : regions.find((item) => item.id === region)?.label;
+	const timelineLabel = `${model.model}${regionLabel ? `（${regionLabel}）` : ''}可用性时间线`;
 	// Only an outage colours the figure; degradation is carried by the glyph and timeline.
 	const availabilityColor = status === 'outage' ? statusText(status) : hasData ? v('text1') : v('text3');
 	return (
@@ -136,7 +137,7 @@ const ModelRow = memo(function ModelRow({
 				{formatLatency(stats.p95_ms)}
 			</Typography>
 			<Box role="cell" sx={{ minWidth: 0, gridArea: { xs: 'strip', md: 'auto' } }}>
-				<UptimeStrip series={hasData ? stats.series : null} height={18} label={`${model.model}${regionLabel ? `（${regionLabel}）` : ''}可用性时间线`} />
+				<ModelTimeline series={stats.series} label={timelineLabel} />
 			</Box>
 			<Stack role="cell" direction="row" alignItems="center" sx={{ gridArea: { xs: 'meta', md: 'auto' }, justifyContent: { xs: 'space-between', md: 'flex-start' }, minWidth: 0, gap: 1.5 }}>
 				<Typography component="span" className="num" sx={{ display: { md: 'none' }, fontSize: size.xs, color: v('text3'), whiteSpace: 'nowrap' }}>

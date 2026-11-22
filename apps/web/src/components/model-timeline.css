@@ -1,0 +1,159 @@
+.model-timeline-track {
+	--baseline-center: 13px;
+	position: relative;
+	width: 100%;
+	min-width: 0;
+	height: 24px;
+}
+
+.model-timeline-track [data-tone='ok'] { --segment: color-mix(in srgb, var(--ok-fill) 44%, var(--surface)); }
+.model-timeline-track [data-tone='warn'] { --segment: color-mix(in srgb, var(--warn-fill) 91%, var(--surface)); }
+.model-timeline-track [data-tone='crit'] { --segment: color-mix(in srgb, var(--crit-fill) 86%, var(--surface)); }
+.model-timeline-track [data-tone='pending'] { --segment: var(--surface-3); }
+
+.model-timeline-events {
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+}
+
+.model-timeline-guide {
+	position: absolute;
+	inset-block: 1px;
+	width: 1px;
+	background: var(--border);
+}
+
+.model-timeline-baseline,
+.model-timeline-event {
+	position: absolute;
+	top: calc(var(--baseline-center) - 1px);
+	height: 2px;
+	background: var(--segment);
+}
+
+.model-timeline-baseline[data-tone='none'] {
+	height: 0;
+	border-top: 1px dashed var(--none-fill);
+}
+
+.model-timeline-event > i {
+	position: absolute;
+	left: 50%;
+	bottom: -2px;
+	width: 2px;
+	height: 13px;
+	border-radius: 1px;
+	transform: translateX(-50%);
+	background: var(--segment);
+	transition: opacity 120ms ease-out;
+}
+
+.model-timeline-event[data-tone='warn'] > i { height: 8px; }
+.model-timeline-event[data-active] > i { opacity: 0; }
+
+.model-timeline-event > i::before {
+	position: absolute;
+	top: -3px;
+	left: 50%;
+	width: 6px;
+	height: 5px;
+	border-radius: 1px;
+	transform: translateX(-50%);
+	background: var(--segment);
+	content: '';
+}
+
+.model-timeline-event[data-tone='warn'] > i::before,
+.model-timeline-lift[data-tone='warn'] > i {
+	clip-path: polygon(50% 0, 100% 100%, 0 100%);
+}
+
+.model-timeline-cursor {
+	position: absolute;
+	inset-block: 1px;
+	left: var(--point-center);
+	width: clamp(9px, var(--bucket-width), 18px);
+	border-radius: 6px;
+	background: color-mix(in srgb, var(--text-2) 13%, transparent);
+	pointer-events: none;
+	transform: translateX(-50%);
+}
+
+.model-timeline-lift {
+	--marker-color: var(--segment);
+	position: absolute;
+	z-index: 1;
+	top: var(--baseline-center);
+	left: var(--point-center);
+	width: 12px;
+	height: 12px;
+	margin: -6px 0 0 -6px;
+	display: grid;
+	place-items: center;
+	pointer-events: none;
+	filter: drop-shadow(0 2px 3px color-mix(in srgb, var(--marker-color) 28%, transparent));
+	transform: translateY(-13px);
+	animation: model-timeline-rise 300ms cubic-bezier(0.24, 0.7, 0.35, 1) both;
+}
+
+.model-timeline-lift[data-tone='ok'] { --marker-color: var(--ok-fill); }
+.model-timeline-lift:is([data-tone='none'], [data-tone='pending']) { --marker-color: var(--text-3); }
+
+.model-timeline-marker {
+	box-sizing: border-box;
+	width: 9px;
+	height: 9px;
+	border-radius: 50%;
+	background: var(--marker-color);
+}
+
+.model-timeline-lift[data-tone='crit'] > i {
+	width: 10px;
+	height: 10px;
+	border-radius: 2px;
+}
+
+.model-timeline-lift[data-tone='warn'] > i {
+	width: 12px;
+	height: 10px;
+	border-radius: 0;
+}
+
+.model-timeline-lift:is([data-tone='none'], [data-tone='pending']) > i {
+	border: 1.5px solid var(--marker-color);
+	background: var(--surface);
+}
+
+@keyframes model-timeline-rise {
+	from { opacity: 0.35; transform: translateY(0) scale(0.35); }
+	65% { opacity: 1; transform: translateY(-15px) scale(1.15); }
+	to { opacity: 1; transform: translateY(-13px) scale(1); }
+}
+
+.model-timeline-tooltip {
+	--tooltip-half: min(50%, 106px);
+	position: absolute;
+	z-index: 5;
+	bottom: calc(100% + 13px);
+	left: clamp(var(--tooltip-half), var(--point-center), calc(100% - var(--tooltip-half)));
+	box-sizing: border-box;
+	width: min(100%, 212px);
+	padding: 6px 10px;
+	border-radius: 7px;
+	background: var(--tooltip-bg);
+	color: var(--tooltip-fg);
+	pointer-events: none;
+	transform: translateX(-50%);
+	font-size: 0.75rem;
+	font-variant-numeric: tabular-nums;
+	line-height: 1.55;
+	box-shadow: 0 8px 24px -10px rgb(0 0 0 / 30%);
+}
+
+.model-timeline-time { opacity: 0.75; }
+
+@media (prefers-reduced-motion: reduce) {
+	.model-timeline-lift { animation: none; }
+	.model-timeline-event > i { transition: none; }
+}
