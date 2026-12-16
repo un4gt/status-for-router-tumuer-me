@@ -17,12 +17,15 @@ type Snapshot = {
 
 type HistoricalRefresh = ReturnType<ReturnType<typeof createLongOverview>['load']>;
 const MAX_HISTORICAL_STALE_MS = 10 * 60 * 1000;
+// A visible page polls every minute. Allow one missed poll before stopping prefetch.
+const HISTORICAL_ACTIVE_MS = 2 * 60 * 1000;
 
 export function createPublicStatusCache(services: Services, clock = Date.now) {
 	let snapshot: Snapshot | undefined;
 	const longOverview = services.db.filename && services.db.filename !== ':memory:' ? createLongOverview(services) : undefined;
 	const previousLongWindows = new Map<LongWindow, { overview: OverviewResponse; snapshot: Snapshot }>();
 	const pendingLongWindows = new Map<LongWindow, { snapshot: Snapshot; result: HistoricalRefresh }>();
+	const lastRequestedAt = new Map<LongWindow, number>();
 	let closed = false;
 
 	function readSnapshot<T>(read: (current: Snapshot) => T): T {
@@ -89,6 +92,7 @@ export function createPublicStatusCache(services: Services, clock = Date.now) {
 		if (!longOverview || services.db.inTransaction || (window !== '7d' && window !== '30d')) {
 			return readSnapshot((current) => buildOverview(current, window));
 		}
+		if (!waitForFresh) lastRequestedAt.set(window, clock());
 		const current = readSnapshot((value) => value);
 		const cached = previousLongWindows.get(window);
 		const usable =
@@ -128,7 +132,13 @@ export function createPublicStatusCache(services: Services, clock = Date.now) {
 		overview,
 		refreshHistorical: () => {
 			if (!longOverview || closed) return;
-			return Promise.all(HISTORICAL_WINDOWS.map((window) => overview(window, true)))
+			const now = clock();
+			const active = HISTORICAL_WINDOWS.filter((window) => {
+				const last = lastRequestedAt.get(window);
+				return last !== undefined && now >= last && now - last < HISTORICAL_ACTIVE_MS;
+			});
+			if (!active.length) return;
+			return Promise.all(active.map((window) => overview(window, true)))
 				.catch(() => console.error('Unable to refresh historical status overviews'));
 		},
 		close: () => {

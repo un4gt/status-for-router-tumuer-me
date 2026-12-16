@@ -30,7 +30,6 @@ const server = Bun.serve({
 	},
 });
 scheduler.start();
-void publicStatus.refreshHistorical();
 console.log(
 	`Router status listening on ${server.url} (mode=${config.monitoringMode}, regions=${config.regions.map((region) => region.id).join(',')})`,
 );

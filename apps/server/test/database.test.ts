@@ -43,7 +43,7 @@ describe('configuration and SQLite', () => {
 		expect(services.db.query('SELECT * FROM results').all()).toHaveLength(1);
 		expect(services.db.query('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' });
 		expect(services.db.query('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
-		expect(services.db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
+		expect(services.db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
 	});
 	test('selection is atomic, repeatable, preserves history, and leaves network checks enabled', () => {
 		const services = fixture();
@@ -193,6 +193,24 @@ describe('configuration and SQLite', () => {
 
 			updateCheckSettings(services, id, { interval_seconds: 600 });
 			expect((await cache.overview('30d')).models[0].probe_interval_ms).toBe(600_000);
+		} finally {
+			await cache.close();
+		}
+	});
+	test('only prefetches recently requested historical windows and lets them go idle', async () => {
+		const services = fixture({ databasePath: join(temporaryDirectory(), 'status.sqlite'), monitoringMode: 'live' });
+		let now = Date.UTC(2026, 11, 16);
+		const cache = createPublicStatusCache(services, () => now);
+		try {
+			await cache.overview('5h');
+			expect(cache.refreshHistorical()).toBeUndefined();
+			await cache.overview('7d');
+			now += 60_000;
+			await cache.refreshHistorical();
+			now += 60_000;
+			expect(cache.refreshHistorical()).toBeUndefined();
+			// A background refresh of 7d must not populate 30d with an older snapshot.
+			expect((await cache.overview('30d')).generated_at).toBe(now);
 		} finally {
 			await cache.close();
 		}

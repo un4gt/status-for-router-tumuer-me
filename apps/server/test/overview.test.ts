@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { insertResult, saveSelection, updateCheckSettings } from '../src/db';
 import { getOverview } from '../src/overview';
+import type { OverviewHistory } from '../src/overviewSamples';
 import { fixture } from './helpers';
 
 const NOW = Date.parse('2026-11-04T00:00:00.000Z');
@@ -21,6 +22,36 @@ function seedNetwork(services: ReturnType<typeof fixture>, checkId: string, regi
 }
 
 describe('overview aggregation', () => {
+	test('rolling aggregates match a fresh scan after expiry, late data and historical changes', () => {
+		const services = fixture({ monitoringMode: 'live' });
+		const history: OverviewHistory = new Map();
+		const start = NOW - 7 * 24 * HOUR;
+		const sample = { check_id: 'net:root', region_id: 'tokyo', source: 'globalping', success: 1 } as const;
+		const compare = (now: number) => {
+			const incremental = getOverview(services, '7d', now, undefined, history);
+			expect(incremental).toEqual(getOverview(services, '7d', now));
+			return history.get('7d')!.samples;
+		};
+		insertResult(services, { ...sample, ts: start, latency_ms: 900 });
+		insertResult(services, { ...sample, ts: start + 1000, latency_ms: 10 });
+		insertResult(services, { ...sample, ts: NOW, latency_ms: null });
+		insertResult(services, { ...sample, ts: NOW + 1000, latency_ms: 20 });
+		const initial = compare(NOW);
+		insertResult(services, { ...sample, ts: NOW - HOUR, latency_ms: 10 });
+		insertResult(services, { ...sample, ts: start + 1, latency_ms: 700 });
+		insertResult(services, { ...sample, ts: NOW + 500, latency_ms: 30 });
+		expect(compare(NOW + 1000)).toBe(initial);
+		services.db.query('UPDATE results SET latency_ms=500 WHERE ts=?').run(NOW);
+		expect(compare(NOW + 1000)).not.toBe(initial);
+		const removed = services.db.query<{ id: number }, [number]>('SELECT id FROM results WHERE ts=?').get(NOW)!;
+		services.db.query('DELETE FROM results WHERE ts=?').run(NOW);
+		compare(NOW + 1000);
+		services.db.query(
+			"INSERT INTO results(id,check_id,ts,source,region_id,success,latency_ms) VALUES(?,'net:root',?,'globalping','tokyo',1,600)",
+		).run(removed.id, NOW);
+		compare(NOW + 1000);
+		compare(NOW);
+	});
 	test('aggregates unified and per-region model health with p95 and worst-region status', () => {
 		const services = fixture({ monitoringMode: 'live' });
 		saveSelection(services, [{ model: 'embed', type: 'model' }]);
